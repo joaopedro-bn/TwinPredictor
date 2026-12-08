@@ -1,171 +1,221 @@
-import { useState, useEffect, useRef } from 'react';
-import type { TelemetryReading, ScenarioType, MaintenanceAlert } from './types';
-import { generateReading, generateAlertsForReading } from './simulation/compressorEngine';
-import { Header } from './components/Header';
-import { DigitalTwinViewer } from './components/DigitalTwinViewer';
-import { HealthScoreCard } from './components/HealthScoreCard';
-import { TelemetryCards } from './components/TelemetryCards';
-import { TelemetryCharts } from './components/TelemetryCharts';
-import { ScenarioSelector } from './components/ScenarioSelector';
-import { AlertsFeed } from './components/AlertsFeed';
-import { ModelEvaluationTab } from './components/ModelEvaluationTab';
-import { ArchitectureTab } from './components/ArchitectureTab';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CompressorViewer3D } from './components/CompressorViewer3D';
+import { ConditionPanel } from './components/ConditionPanel';
+import { ProjectOverview } from './components/ProjectOverview';
+import { ScenarioBar } from './components/ScenarioBar';
+import { TelemetryStrip } from './components/TelemetryStrip';
+import { TopBar, type ActiveScreen } from './components/TopBar';
+import { TrendCharts } from './components/TrendCharts';
+import { EQUIPMENT, SCENARIOS } from './sim/compressor';
+import { diagnose, makeAlert, makeSample, RAMP_STEPS, trainDetector } from './sim/model';
+import type { Alert, ComponentId, Sample, ScenarioId, VariableKey } from './types';
+
+const INITIAL_WINDOW = 32;
+const MAX_WINDOW = 40;
+
+function buildInitialHistory(model: ReturnType<typeof trainDetector>): Sample[] {
+  const list: Sample[] = [];
+  let prev: number | null = null;
+  const now = Date.now();
+  for (let i = 0; i < INITIAL_WINDOW; i++) {
+    const sampleDate = new Date(now - (INITIAL_WINDOW - 1 - i) * 2000);
+    const s = makeSample(model, 'normal', i, 0, prev, sampleDate);
+    prev = s.anomalyScore;
+    list.push(s);
+  }
+  return list;
+}
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'analytics' | 'architecture'>('dashboard');
-  const [scenario, setScenario] = useState<ScenarioType>('NORMAL');
-  const [severity, setSeverity] = useState<number>(0.85);
+  const model = useMemo(() => trainDetector(), []);
+
+  const [screen, setScreen] = useState<ActiveScreen>('monitoring');
+  const [scenario, setScenario] = useState<ScenarioId>('normal');
+  const [severity, setSeverity] = useState<number>(0);
+  const [autoRamp, setAutoRamp] = useState<boolean>(true);
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
-  const [speed, setSpeed] = useState<number>(1);
-  const timeStepRef = useRef<number>(20);
+  const [speed, setSpeed] = useState<1 | 2>(1);
 
-  // Histórico de leituras para gráficos
-  const [history, setHistory] = useState<TelemetryReading[]>(() => {
-    const initial: TelemetryReading[] = [];
-    for (let i = 0; i < 20; i++) {
-      initial.push(generateReading('NORMAL', i, 0.5));
-    }
-    return initial;
-  });
+  const [selectedVariable, setSelectedVariable] = useState<VariableKey>('temperature');
+  const [selectedComponent, setSelectedComponent] = useState<ComponentId | null>(null);
 
-  // Alertas gerados
-  const [alerts, setAlerts] = useState<MaintenanceAlert[]>([]);
-  const lastAlertTimeRef = useRef<number>(0);
+  const [history, setHistory] = useState<Sample[]>(() => buildInitialHistory(model));
+  const [alerts, setAlerts] = useState<Alert[]>([]);
 
-  // Leitura atual
-  const currentReading = history[history.length - 1] || generateReading('NORMAL', 0, 0.5);
+  const stepRef = useRef<number>(INITIAL_WINDOW);
+  const severityRef = useRef<number>(0);
+  const smoothedScoreRef = useRef<number | null>(
+    history.length > 0 ? history[history.length - 1].anomalyScore : null,
+  );
+  const lastAlertKeyRef = useRef<string>('');
+  const lastAlertTickRef = useRef<number>(0);
 
-  // Loop de simulação em tempo real
+  const currentSample = history[history.length - 1];
+
+  const updateSeverity = useCallback((val: number) => {
+    severityRef.current = val;
+    setSeverity(val);
+  }, []);
+
+  // Troca de cenário: inicia rampa progressiva em falhas para demonstrar transição gradual
+  const handleSelectScenario = useCallback(
+    (next: ScenarioId) => {
+      setScenario(next);
+      if (next === 'normal') {
+        updateSeverity(0);
+        setAutoRamp(true);
+      } else {
+        updateSeverity(0.22);
+        setAutoRamp(true);
+        setIsPlaying(true);
+      }
+    },
+    [updateSeverity],
+  );
+
+  // Loop de aquisição simulada
   useEffect(() => {
     if (!isPlaying) return;
 
-    const intervalTime = Math.max(400, 2500 / speed);
-    const interval = setInterval(() => {
-      timeStepRef.current += 1;
-      const nextTime = timeStepRef.current;
-      const newReading = generateReading(scenario, nextTime, severity);
+    const intervalMs = speed === 2 ? 750 : 1500;
+    const timer = window.setInterval(() => {
+      stepRef.current += 1;
+      const t = stepRef.current;
 
-      setHistory((prevHistory) => {
-        const updated = [...prevHistory, newReading];
-        return updated.slice(-30); // mantém as últimas 30 leituras na janela deslizante
-      });
+      const nextSev =
+        scenario === 'normal'
+          ? 0
+          : autoRamp
+            ? Math.min(1, severityRef.current + 1 / (RAMP_STEPS * 0.45))
+            : severityRef.current;
 
-      // Avaliação de geração de alertas
-      const now = Date.now();
-      if (newReading.conditionLevel !== 'NORMAL' && now - lastAlertTimeRef.current > 7000 / speed) {
-        const alert = generateAlertsForReading(newReading, scenario);
+      severityRef.current = nextSev;
+      setSeverity(nextSev);
+
+      const nextSample = makeSample(
+        model,
+        scenario,
+        t,
+        nextSev,
+        smoothedScoreRef.current,
+        new Date(),
+      );
+      smoothedScoreRef.current = nextSample.anomalyScore;
+
+      setHistory((prevHist) => [...prevHist, nextSample].slice(-MAX_WINDOW));
+
+      if (nextSample.condition !== 'normal') {
+        const alert = makeAlert(nextSample);
         if (alert) {
-          setAlerts((prevAlerts) => [alert, ...prevAlerts.slice(0, 19)]);
-          lastAlertTimeRef.current = now;
+          const key = `${alert.level}:${alert.title}`;
+          if (key !== lastAlertKeyRef.current || t - lastAlertTickRef.current >= 10) {
+            lastAlertKeyRef.current = key;
+            lastAlertTickRef.current = t;
+            setAlerts((prev) => [alert, ...prev].slice(0, 20));
+          }
         }
+      } else {
+        lastAlertKeyRef.current = '';
       }
-    }, intervalTime);
+    }, intervalMs);
 
-    return () => clearInterval(interval);
-  }, [isPlaying, speed, scenario, severity]);
+    return () => window.clearInterval(timer);
+  }, [isPlaying, speed, scenario, autoRamp, model]);
 
-  const handleTogglePlay = () => setIsPlaying((p) => !p);
-
-  const handleReset = () => {
-    timeStepRef.current = 20;
-    const initial: TelemetryReading[] = [];
-    for (let i = 0; i < 20; i++) {
-      initial.push(generateReading(scenario, i, severity));
-    }
-    setHistory(initial);
-  };
-
-  const handleAcknowledgeAlert = (id: string) => {
-    setAlerts((prev) =>
-      prev.map((a) => (a.id === id ? { ...a, acknowledged: true } : a))
-    );
-  };
-
-  const handleClearAlerts = () => {
+  const handleReset = useCallback(() => {
+    stepRef.current = INITIAL_WINDOW;
+    lastAlertKeyRef.current = '';
+    lastAlertTickRef.current = 0;
+    setScenario('normal');
+    updateSeverity(0);
+    setAutoRamp(true);
+    setSelectedComponent(null);
     setAlerts([]);
-  };
+    const initial = buildInitialHistory(model);
+    smoothedScoreRef.current = initial[initial.length - 1]?.anomalyScore ?? null;
+    setHistory(initial);
+  }, [model, updateSeverity]);
+
+  // Componente destacado por alerta no 3D
+  const alertComponent: ComponentId | null = useMemo(() => {
+    if (currentSample.condition === 'normal') return null;
+    return diagnose(currentSample).component ?? SCENARIOS[scenario].component;
+  }, [currentSample, scenario]);
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-cyan-500 selection:text-slate-950">
-      {/* Top Header */}
-      <Header
+    <div className="min-h-screen flex flex-col bg-page text-ink">
+      <TopBar
+        screen={screen}
+        onScreenChange={setScreen}
+        condition={currentSample.condition}
         isPlaying={isPlaying}
-        onTogglePlay={handleTogglePlay}
+        onTogglePlay={() => setIsPlaying((p) => !p)}
         onReset={handleReset}
         speed={speed}
         onSpeedChange={setSpeed}
-        activeTab={activeTab}
-        onTabChange={setActiveTab}
       />
 
-      {/* Main Container */}
-      <main className="flex-1 max-w-7xl w-full mx-auto p-3 sm:p-4 lg:p-6 space-y-4 lg:space-y-6">
-        {activeTab === 'dashboard' && (
-          <div className="space-y-4 lg:space-y-6 animate-fadeIn">
-            {/* Top Control: Scenario Selector */}
-            <ScenarioSelector
-              currentScenario={scenario}
-              onSelectScenario={setScenario}
+      <main className="flex-1 max-w-[1400px] w-full mx-auto px-4 sm:px-6 py-5">
+        {screen === 'monitoring' ? (
+          <div className="space-y-4 fade-in">
+            <ScenarioBar
+              scenario={scenario}
+              onSelectScenario={handleSelectScenario}
               severity={severity}
-              onSeverityChange={setSeverity}
+              autoRamp={autoRamp}
+              onAutoRampChange={setAutoRamp}
+              onSeverityChange={updateSeverity}
             />
 
-            {/* Middle Section: Digital Twin Visual Mirror & Health Score Card */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
               <div className="lg:col-span-8">
-                <DigitalTwinViewer currentReading={currentReading} isPlaying={isPlaying} />
+                <CompressorViewer3D
+                  sample={currentSample}
+                  isPlaying={isPlaying}
+                  alertComponent={alertComponent}
+                  selectedComponent={selectedComponent}
+                  onSelectComponent={setSelectedComponent}
+                  selectedVariable={selectedVariable}
+                  onSelectVariable={setSelectedVariable}
+                />
               </div>
               <div className="lg:col-span-4">
-                <HealthScoreCard reading={currentReading} />
-              </div>
-            </div>
-
-            {/* 6 Key Operational Telemetry KPI Cards */}
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
-                  Grandezas Monitoradas em Tempo Real (6 Variáveis de Escopo)
-                </h3>
-                <span className="text-[11px] text-cyan-400 font-mono">
-                  Última leitura: {currentReading.timestamp}
-                </span>
-              </div>
-              <TelemetryCards reading={currentReading} />
-            </div>
-
-            {/* Bottom Section: Trend Charts & Maintenance Alerts Feed */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              <div className="lg:col-span-7">
-                <TelemetryCharts history={history} />
-              </div>
-              <div className="lg:col-span-5">
-                <AlertsFeed
+                <ConditionPanel
+                  sample={currentSample}
+                  model={model}
                   alerts={alerts}
-                  onAcknowledge={handleAcknowledgeAlert}
-                  onClear={handleClearAlerts}
+                  onClearAlerts={() => setAlerts([])}
+                  onFocusComponent={setSelectedComponent}
                 />
               </div>
             </div>
+
+            <TelemetryStrip
+              sample={currentSample}
+              selectedVariable={selectedVariable}
+              onSelectVariable={setSelectedVariable}
+              onFocusComponent={setSelectedComponent}
+            />
+
+            <TrendCharts
+              history={history}
+              selectedVariable={selectedVariable}
+              model={model}
+            />
           </div>
+        ) : (
+          <ProjectOverview onBackToMonitoring={() => setScreen('monitoring')} />
         )}
-
-        {activeTab === 'analytics' && <ModelEvaluationTab />}
-
-        {activeTab === 'architecture' && <ArchitectureTab />}
       </main>
 
-      {/* Industrial Footer */}
-      <footer className="border-t border-slate-900 bg-slate-950/80 px-4 py-4 text-xs text-slate-500">
-        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-cyan-500 inline-block"></span>
-            <span>
-              <strong>TwinPredictor</strong> &bull; Gêmeo Digital para Manutenção Preditiva de Compressores de Ar
-            </span>
-          </div>
-          <div>
-            <span>Projeto Valgroup &bull; Base Teórica: Isolation Forest (Liu et al., 2008) &bull; Normas ISO 17359 / IEC 62443</span>
-          </div>
+      <footer className="border-t border-line bg-surface/70 px-4 sm:px-6 py-3 text-xs text-muted">
+        <div className="max-w-[1400px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
+          <span>
+            <strong className="font-semibold text-ink">TwinPredictor</strong> · Protótipo conceitual de gêmeo digital ({EQUIPMENT.manufacturer} {EQUIPMENT.model})
+          </span>
+          <span>
+            Valgroup · Detecção multivariada via Isolation Forest · Apoio à decisão (modo somente leitura)
+          </span>
         </div>
       </footer>
     </div>

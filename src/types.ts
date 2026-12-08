@@ -1,65 +1,49 @@
-export type ConditionLevel = 'NORMAL' | 'ATENÇÃO' | 'ANOMALIA';
+export type Condition = 'normal' | 'atencao' | 'anomalia';
 
-export interface TelemetryReading {
-  timestamp: string;
-  timeIndex: number;
-  // 6 Grandezas obrigatórias do projeto TwinPredictor
-  temperature: number; // °C (Temp. Descarga / Óleo)
-  pressure: number;    // bar (Pressão da Linha de Ar)
-  flowRate: number;    // m³/min (Vazão Volumétrica)
-  vibration: number;   // mm/s RMS (Vibração Mecânica - ISO 17359/10816)
-  current: number;     // A (Corrente Elétrica do Motor)
-  power: number;       // kW (Potência Ativa Consumida)
+/** As seis grandezas monitoradas definidas no escopo do projeto. */
+export type VariableKey = 'temperature' | 'pressure' | 'flow' | 'vibration' | 'current' | 'power';
 
-  // Resultados dos Modelos e Indicadores
-  healthScore: number;     // 0 a 100% (Indicador de síntese da condição)
-  conditionLevel: ConditionLevel;
-  anomalyScore: number;    // -1.0 (anomalia severa) a +0.5 (altamente normal)
-  isAnomaly: boolean;
-  contributingFactors: string[]; // Variáveis que mais desviaram
+export type Readings = Record<VariableKey, number>;
+
+export interface Sample extends Readings {
+  t: number;            // índice da amostra
+  time: string;         // hh:mm:ss
+  anomalyScore: number; // Isolation Forest, 0..1 (≈0,4–0,5 normal; →1 anômalo)
+  healthScore: number;  // 0..100 (indicador próprio, fórmula provisória)
+  condition: Condition;
+  deviations: Record<VariableKey, number>; // desvio padronizado (z) por variável
 }
 
-export type ScenarioType = 
-  | 'NORMAL'
-  | 'BEARING_WEAR'
-  | 'FILTER_CLOG'
-  | 'AIR_LEAK'
-  | 'COOLING_FAILURE';
+export type ScenarioId = 'normal' | 'valve' | 'rider' | 'cooler' | 'filter' | 'drive' | 'leak';
 
-export interface ScenarioDefinition {
-  id: ScenarioType;
-  title: string;
-  category: string;
+/** Componentes do modelo 3D que podem ser destacados. */
+export type ComponentId =
+  | 'cooler'
+  | 'intake'
+  | 'motor'
+  | 'belt'
+  | 'crankcase'
+  | 'stage1'
+  | 'stage2'
+  | 'dampers'
+  | 'piping'
+  | 'frame'
+  | 'panel';
+
+export interface Scenario {
+  id: ScenarioId;
+  name: string;
   description: string;
-  impactSummary: string;
-  expectedBehavior: string;
+  expected: string;
+  component: ComponentId | null;
 }
 
-export interface MaintenanceAlert {
+export interface Alert {
   id: string;
-  timestamp: string;
-  level: ConditionLevel;
+  time: string;
+  level: Exclude<Condition, 'normal'>;
   title: string;
-  variable: string;
-  measuredValue: string;
-  baselineValue: string;
-  rootCauseHypothesis: string;
-  recommendedAction: string;
-  acknowledged: boolean;
-}
-
-export interface ModelPerformanceMetrics {
-  algorithm: string;
-  samplesEvaluated: number;
-  precision: number;
-  recall: number;
-  f1Score: number;
-  falsePositiveRate: number;
-  accuracy: number;
-  confusionMatrix: {
-    tp: number;
-    fp: number;
-    tn: number;
-    fn: number;
-  };
+  detail: string;
+  action: string;
+  component: ComponentId | null;
 }
